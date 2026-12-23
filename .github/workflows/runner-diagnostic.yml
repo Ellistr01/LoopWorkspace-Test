@@ -1,0 +1,23 @@
+name: Isolated runner allocation diagnostic
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/runner-diagnostic.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  linux-control:
+    name: Free Linux allocation control
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: uname -s
+  mac-control:
+    name: Free Xcode 27 allocation diagnostic
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - run: |
+          sw_vers
+          xcodebuild -version
+          test -d /Applications/Xcode_27.1.app/Contents/Developer
