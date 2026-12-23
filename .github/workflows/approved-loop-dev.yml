@@ -1,0 +1,164 @@
+name: Approved Loop dev build
+run-name: Loop dev 90fba6b - ${{ inputs.phase }}
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "Validate signing first; release only after verified validation and explicit approval"
+        required: true
+        type: choice
+        default: validate
+        options:
+          - validate
+          - release
+permissions:
+  contents: read
+concurrency:
+  group: loop-existing-testflight-1618245387
+  cancel-in-progress: false
+env:
+  UPSTREAM_SHA: 90fba6bc17991136f4da9990ae9955f2944ec07b
+  DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+  GIT_TERMINAL_PROMPT: '0'
+  MATCH_READONLY: 'true'
+  FASTLANE_SKIP_UPDATE_CHECK: 'true'
+  EXPECTED_APP_ID: '1618245387'
+  EXPECTED_BUILD: '6'
+jobs:
+  validate-input:
+    name: Check required secret presence (no values)
+    if: github.ref == 'refs/heads/main' && github.repository == 'Ellistr01/LoopWorkspace-Test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check six existing credential names
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in TEAMID GH_PAT FASTLANE_KEY_ID FASTLANE_ISSUER_ID FASTLANE_KEY MATCH_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Required credential $name is not configured."
+              exit 1
+            fi
+          done
+          echo "All six required credential names are configured."
+  build:
+    name: Existing app - read-only signing and approved release
+    needs: validate-input
+    runs-on: xcode-27
+    timeout-minutes: 75
+    steps:
+      - name: Verify runner and exact Xcode
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          test "$(xcodebuild -version | head -n 1)" = "Xcode 27.1"
+      - name: Fetch immutable official dev source and pinned dependencies
+        run: |
+          set -euo pipefail
+          git init
+          git remote add origin https://github.com/LoopKit/LoopWorkspace.git
+          git fetch --no-tags --depth 1 origin "$UPSTREAM_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
+          git -c protocol.file.allow=never submodule update --init --recursive --depth 1
+          git submodule status --recursive | tee "$RUNNER_TEMP/submodule-status.txt"
+          if grep -Eq '^[+U-]' "$RUNNER_TEMP/submodule-status.txt"; then
+            echo "::error::Submodule revision mismatch"
+            exit 1
+          fi
+          test ! -e patches/lock-screen-glucose.patch
+          if git -C Loop grep -q 'struct LockScreenGlucoseWidget'; then
+            echo 'Unexpected experimental widget; stopping.'
+            exit 1
+          fi
+          echo "Verified approved official dev commit $UPSTREAM_SHA and dependencies."
+      - name: Install official Fastlane dependencies
+        run: bundle install
+      - name: Suppress Match tables as in official workflow
+        run: |
+          set -euo pipefail
+          TABLE_PRINTER_PATH=$(ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
+          test -f "$TABLE_PRINTER_PATH"
+          sed -i "" "/puts(Terminal::Table.new(params))/d" "$TABLE_PRINTER_PATH"
+      - name: Verify existing Apple application (read only)
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+        run: |
+          bundle exec ruby <<'RUBY'
+          require 'spaceship'
+          token = Spaceship::ConnectAPI::Token.create(
+            key_id: ENV.fetch('FASTLANE_KEY_ID').strip,
+            issuer_id: ENV.fetch('FASTLANE_ISSUER_ID').strip,
+            key: ENV.fetch('FASTLANE_KEY').gsub('\\n', "\n")
+          )
+          Spaceship::ConnectAPI.token = token
+          app = Spaceship::ConnectAPI::App.find("com.#{ENV.fetch('TEAMID')}.loopkit.Loop")
+          abort 'Expected existing App Store Connect application not matched; stopping.' unless app && app.id.to_s == ENV.fetch('EXPECTED_APP_ID')
+          puts "Verified existing App Store Connect application ID #{app.id}."
+          RUBY
+      - name: Validate signing without creating certificates
+        if: inputs.phase == 'validate'
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: bundle exec fastlane validate_secrets
+      - name: Build and archive with official lane and read-only Match
+        if: inputs.phase == 'release'
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: bundle exec fastlane build_loop
+      - name: Verify IPA identity and expected build number before upload
+        if: inputs.phase == 'release'
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+        run: |
+          set -euo pipefail
+          test -f Loop.ipa
+          mkdir -p "$RUNNER_TEMP/verify-ipa"
+          unzip -q Loop.ipa -d "$RUNNER_TEMP/verify-ipa"
+          app="$RUNNER_TEMP/verify-ipa/Payload/Loop.app"
+          plist="$app/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist")" = "com.${TEAMID}.loopkit.Loop"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$plist")" = "$EXPECTED_BUILD"
+          name=$(/usr/libexec/PlistBuddy -c 'Print CFBundleDisplayName' "$plist" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Print CFBundleName' "$plist")
+          test "$name" = "Loop"
+          codesign --verify --strict "$app"
+          echo "Verified signed Loop IPA build $EXPECTED_BUILD for existing application."
+      - name: Upload approved build to existing TestFlight
+        if: inputs.phase == 'release'
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: bundle exec fastlane release
+      - name: Record diagnostic stage (no credential values or signed artifacts)
+        if: always()
+        run: |
+          echo "### Loop dev $UPSTREAM_SHA" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f fastlane/build_stage.txt ]; then
+            echo "Last official Fastlane stage: $(cat fastlane/build_stage.txt)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "Inspect individual job step logs for the result." >> "$GITHUB_STEP_SUMMARY"
