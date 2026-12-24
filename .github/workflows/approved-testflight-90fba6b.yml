@@ -1,0 +1,111 @@
+name: Approved Loop dev TestFlight release 90fba6b
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  compile:
+    name: Compile, sign and upload approved Loop
+    runs-on: xcode-27
+    timeout-minutes: 75
+    env:
+      UPSTREAM_SHA: 90fba6bc17991136f4da9990ae9955f2944ec07b
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Verify free runner and Xcode
+        run: |
+          sw_vers
+          xcodebuild -version
+          test "$(xcodebuild -version | head -n 1)" = "Xcode 27.1"
+      - name: Fetch immutable official source and submodules
+        run: |
+          set -euo pipefail
+          mkdir source
+          cd source
+          git init
+          git remote add origin https://github.com/LoopKit/LoopWorkspace.git
+          git fetch --no-tags --depth 1 origin "$UPSTREAM_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
+          git -c protocol.file.allow=never submodule update --init --recursive --depth 1
+          git submodule status --recursive | tee "$RUNNER_TEMP/submodule-status.txt"
+          if grep -Eq '^[+U-]' "$RUNNER_TEMP/submodule-status.txt"; then
+            echo "Submodule revision mismatch"
+            exit 1
+          fi
+          echo "Verified official upstream $UPSTREAM_SHA and pinned submodule revisions"
+      - name: Build official Release scheme without signing
+        working-directory: source
+        run: |
+          set -euo pipefail
+          xcodebuild -workspace LoopWorkspace.xcworkspace \
+            -scheme LoopWorkspace \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/LoopDerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$RUNNER_TEMP/loop-build.log"
+          test -d "$RUNNER_TEMP/LoopDerivedData/Build/Products/Release-iphoneos/Loop.app"
+          echo "Unsigned Loop Release compilation succeeded for $UPSTREAM_SHA"
+      - name: Sign and upload approved build with identity and duplicate guards
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in TEAMID GH_PAT FASTLANE_KEY_ID FASTLANE_ISSUER_ID FASTLANE_KEY MATCH_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Required credential $name is not configured."
+              exit 1
+            fi
+          done
+          echo 'All six existing secret names are present.'
+          cd source
+          export GITHUB_WORKSPACE="$PWD"
+          export MATCH_READONLY=true FASTLANE_SKIP_UPDATE_CHECK=true
+          echo "::add-mask::$(printf '%s:%s' "$GITHUB_REPOSITORY_OWNER" "$GH_PAT" | base64 | tr -d '\n')"
+          echo "Installing pinned Fastlane dependencies without credential environment"
+          env -u TEAMID -u GH_PAT -u FASTLANE_KEY_ID -u FASTLANE_ISSUER_ID -u FASTLANE_KEY -u MATCH_PASSWORD bundle install
+          TABLE_PRINTER_PATH=$(env -u TEAMID -u GH_PAT -u FASTLANE_KEY_ID -u FASTLANE_ISSUER_ID -u FASTLANE_KEY -u MATCH_PASSWORD bundle exec ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
+          test -f "$TABLE_PRINTER_PATH"
+          sed -i "" "/puts(Terminal::Table.new(params))/d" "$TABLE_PRINTER_PATH"
+
+          # Require the known app and the last confirmed upload before proceeding.
+          cat > "$RUNNER_TEMP/check_testflight.rb" <<'RUBY'
+          require 'spaceship'
+          token = Spaceship::ConnectAPI::Token.create(
+            key_id: ENV.fetch('FASTLANE_KEY_ID').strip,
+            issuer_id: ENV.fetch('FASTLANE_ISSUER_ID').strip,
+            key: ENV.fetch('FASTLANE_KEY').gsub('\\n', "\n")
+          )
+          Spaceship::ConnectAPI.token = token
+          app = Spaceship::ConnectAPI::App.find("com.#{ENV.fetch('TEAMID')}.loopkit.Loop")
+          abort 'Expected existing App Store Connect application not matched; stopping.' unless app && app.id.to_s == '1618245387'
+          builds = Spaceship::ConnectAPI::Build.all(app_id: app.id, sort: '-uploadedDate')
+          latest = builds.first
+          abort 'Latest TestFlight build is not the known valid build 5; stopping to prevent duplicate uploads.' unless latest && latest.version.to_s == '5' && latest.processing_state == 'VALID'
+          abort 'Build 6 already exists; stopping to prevent duplicate uploads.' if builds.any? { |b| b.version.to_s == '6' }
+          puts 'Verified existing App Store Connect app 1618245387 and valid build 5; no build 6 present.'
+          RUBY
+          bundle exec ruby "$RUNNER_TEMP/check_testflight.rb"
+          echo "Building signed release with existing credentials in read-only Match mode"
+          bundle exec fastlane build_loop
+          test -f Loop.ipa
+          mkdir -p "$RUNNER_TEMP/verified-ipa"
+          unzip -q Loop.ipa -d "$RUNNER_TEMP/verified-ipa"
+          app="$RUNNER_TEMP/verified-ipa/Payload/Loop.app"
+          test -d "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "com.${TEAMID}.loopkit.Loop"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")" = "6"
+          display_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$app/Info.plist")
+          test "$display_name" = "Loop"
+          codesign --verify --deep --strict "$app"
+          echo "Verified signed Loop IPA, existing bundle identifier, and build 6"
+          bundle exec ruby "$RUNNER_TEMP/check_testflight.rb"
+          echo "Upload approved build 6 once"
+          bundle exec fastlane release
+          echo "Fastlane upload completed; Apple processing still needs verification."
