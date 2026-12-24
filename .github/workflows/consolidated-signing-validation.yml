@@ -1,8 +1,6 @@
 name: One-shot consolidated signing validation
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/consolidated-signing-validation.yml']
+  workflow_dispatch:
 permissions: {}
 jobs:
   compile:
